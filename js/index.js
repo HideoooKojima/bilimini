@@ -93,6 +93,15 @@ function normalizeRoute(target) {
     };
   }
 
+  if (api.isDesktopHomeUrl(target)) {
+    return {
+      url: api.urls.HOME,
+      ua: userAgent.mobile,
+      isPlayer: false,
+      label: '移动端首页'
+    };
+  }
+
   // Keep desktop UA for explicit desktop hosts (space, www, search) and mobile UA for m.bilibili.com
   const isMobileHost = /^https?:\/\/m\.bilibili\.com\b/i.test(target);
   return {
@@ -388,10 +397,9 @@ function initWindowResizePersistence() {
 function handlePotentialRouteUpgrade(url) {
   if (!url || !/^https?:\/\//i.test(url)) return false;
 
-  // After completing login on passport.bilibili.com, Bilibili redirects to desktop www.bilibili.com/
-  // Bounce back to the compact mobile homepage with the freshly authenticated session cookies.
-  if (api.isLoginUrl(_history.lastLoadedUrl) && /^https?:\/\/www\.bilibili\.com\/?(?:[?#].*)?$/i.test(url)) {
-    api.log('登录完成，自动返回移动版首页');
+  // Never land on PC desktop homepage (e.g. after QR/account login redirect or clicking logo)
+  if (api.isDesktopHomeUrl(url)) {
+    api.log(`检测到 PC 首页地址，自动切换至移动版首页：${url}`);
     _history.go(api.urls.HOME, { force: true });
     return true;
   }
@@ -402,7 +410,7 @@ function handlePotentialRouteUpgrade(url) {
     (api.parseVideoUrl(url) && /^https?:\/\/m\.bilibili\.com/i.test(url)) ||
     (api.parseBangumiUrl(url) && /^https?:\/\/m\.bilibili\.com/i.test(url)) ||
     (api.parseLiveUrl(url) && !/\/blanc\/\d+/i.test(url)) ||
-    (api.isLoginUrl(url) && !/^https?:\/\/passport\.bilibili\.com\/login/i.test(url));
+    (api.isLoginUrl(url) && !/^https?:\/\/passport\.bilibili\.com\/login(?:[?#]|$)/i.test(url));
 
   if (needsUpgrade && route.url !== _history.lastTarget) {
     _history.go(route.url);
@@ -416,15 +424,21 @@ function initWebviewEvents() {
   wv.setAttribute('useragent', userAgent.mobile);
   wv.setAttribute('src', api.urls.HOME);
 
+  wv.addEventListener('did-navigate', (e) => {
+    if (!e.url) return;
+    if (handlePotentialRouteUpgrade(e.url)) return;
+  });
+
   wv.addEventListener('did-finish-load', () => {
     const url = wv.getURL();
     api.log(`触发 did-finish-load，当前 url: ${url}`);
     _history.isNavigating = false;
+
+    if (handlePotentialRouteUpgrade(url)) return;
+
     _history.lastLoadedUrl = url;
     updateNaviState();
     hideLoading();
-
-    if (handlePotentialRouteUpgrade(url)) return;
 
     v.disableDanmakuButton = !isPlayerUrl(url);
     resizeMainWindowForUrl(url);

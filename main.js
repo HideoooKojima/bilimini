@@ -15,7 +15,7 @@ const {
 const isAccelerator = require('electron-is-accelerator');
 const utils = require('./js/utils.js');
 const biliApi = require('./js/bili-api.js');
-const { isBilibiliHost, buildUserAgents } = require('./js/constants.js');
+const { URLS, isBilibiliHost, isDesktopHomeUrl, buildUserAgents } = require('./js/constants.js');
 
 const platform = process.platform.startsWith('win') ? 'win' : process.platform;
 const UA = buildUserAgents();
@@ -280,11 +280,40 @@ function setupWebviewGuards() {
       return { action: 'deny' };
     });
 
-    // Block bilibili:// or other external app launch schemes
+    // Block bilibili:// or other external app launch schemes, and keep homepage / mobile routes on mobile UA
     contents.on('will-navigate', (e, url) => {
       if (!/^https?:\/\//i.test(url)) {
         utils.log(`阻止非 HTTP(S) 协议跳转：${url}`);
         e.preventDefault();
+        return;
+      }
+      if (isDesktopHomeUrl(url)) {
+        utils.log(`拦截 PC 主页跳转并重定向到移动版首页：${url}`);
+        e.preventDefault();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('webview:navigate', URLS.HOME);
+        }
+        return;
+      }
+      // When redirecting from a desktop-UA page (e.g. passport.bilibili.com login) back to m.bilibili.com,
+      // re-enter through host router so mobile UA is applied before m.bilibili.com sees desktop UA.
+      if (/^https?:\/\/m\.bilibili\.com\b/i.test(url) && contents.getUserAgent() !== UA.mobile) {
+        utils.log(`检测到桌面 UA 跳转移动页，切回移动 UA 加载：${url}`);
+        e.preventDefault();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('webview:navigate', url);
+        }
+      }
+    });
+
+    // Also catch HTTP 302 redirects (e.g. after QR/account login) landing on PC homepage
+    contents.on('did-redirect-navigation', (_e, url, _isInPlace, isMainFrame) => {
+      if (!isMainFrame) return;
+      if (isDesktopHomeUrl(url)) {
+        utils.log(`拦截服务端重定向到 PC 主页，跳转移动版首页：${url}`);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('webview:navigate', URLS.HOME);
+        }
       }
     });
 

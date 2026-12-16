@@ -11,6 +11,7 @@ const {
   parseLiveUrl,
   isLoginUrl,
   isFeedUrl,
+  isDesktopHomeUrl,
   isBilibiliHost,
   parseJumpInput
 } = require('../js/constants.js');
@@ -29,6 +30,7 @@ contextBridge.exposeInMainWorld('bilimini', {
   parseLiveUrl,
   isLoginUrl,
   isFeedUrl,
+  isDesktopHomeUrl,
   isBilibiliHost,
   parseJumpInput,
 

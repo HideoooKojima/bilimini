@@ -3,7 +3,7 @@
 const URLS = {
   HOME: 'https://m.bilibili.com/',
   FEED: 'https://t.bilibili.com/?tab=video',
-  LOGIN: 'https://passport.bilibili.com/login',
+  LOGIN: 'https://passport.bilibili.com/login?gourl=https%3A%2F%2Fm.bilibili.com%2F',
   VIDEO_PREFIX: 'https://www.bilibili.com/video/',
   BANGUMI_PREFIX: 'https://www.bilibili.com/bangumi/play/',
   LIVE_PREFIX: 'https://live.bilibili.com/blanc/'
@@ -71,6 +71,11 @@ function isFeedUrl(url) {
   return /^https?:\/\/t\.bilibili\.com\b/i.test(url);
 }
 
+function isDesktopHomeUrl(url) {
+  if (!url) return false;
+  return /^https?:\/\/(?:www\.)?bilibili\.com\/?(?:index\.html)?(?:[?#].*)?$/i.test(url);
+}
+
 function isBilibiliHost(url) {
   try {
     const u = new URL(url);
@@ -134,6 +139,7 @@ module.exports = {
   parseLiveUrl,
   isLoginUrl,
   isFeedUrl,
+  isDesktopHomeUrl,
   isBilibiliHost,
   parseJumpInput
 };
