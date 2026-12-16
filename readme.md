@@ -8,6 +8,8 @@
 
 本项目基于 [chitosai/bilimini](https://github.com/chitosai/bilimini) 适配更新至最新版 Bilibili 网页与现代 Electron 内核。
 
+下载地址：[Release 2.0.0 · HideoooKojima/bilimini](https://github.com/HideoooKojima/bilimini/releases/tag/2.0.0)（[查看全部 Releases](https://github.com/HideoooKojima/bilimini/releases)）
+
 ![demo](images/demo.gif)
 
 ## v2.0.0 更新内容
