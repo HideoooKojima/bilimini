@@ -10,8 +10,8 @@
 
 ### 下载地址（Windows x64 v2.0.0）
 
-- 绿色便携版（免安装，双击即用）：[bilimini-2.0.0-portable.exe](https://github.com/HideoooKojima/bilimini/releases/download/2.0.0/bilimini-2.0.0-portable.exe)
-- 安装版（NSIS 安装包）：[bilimini.Setup.2.0.0.exe](https://github.com/HideoooKojima/bilimini/releases/download/2.0.0/bilimini.Setup.2.0.0.exe)
+- 绿色便携版（免安装，双击即用）：[bilimini-2.0.0-portable.exe](https://github.com/HideoooKojima/bilimini/releases/download/v2.0.0/bilimini-2.0.0-portable.exe)
+- 安装版（NSIS 安装包）：[bilimini.Setup.2.0.0.exe](https://github.com/HideoooKojima/bilimini/releases/download/v2.0.0/bilimini.Setup.2.0.0.exe)
 
 ![demo](images/demo.gif)
 
