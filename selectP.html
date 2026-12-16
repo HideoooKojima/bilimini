@@ -1,76 +1,97 @@
 <!DOCTYPE html>
-<html lang="cn">
+<html lang="zh-CN">
 <head>
 	<meta charset="UTF-8">
-	<title>Bilibili v.mini</title>
+	<title>Bilibili v.mini 选集</title>
 	<link rel="stylesheet" href="css/child-window.css">
 </head>
 <body>
 	<div id="wrapper">
 		<span id="close" @click="closeWindow">x</span>
 		<div id="select-part" class="list">
-			<p class="list-title">视频分Part</p>
-			<div class="item part" :class="{'current-ep': index === currentPartId}" v-for="(title, index) in partList" :title="title" @click="selectPart(index)"><span v-show="index == currentPartId">● </span>{{ index + 1 }}) {{ title }}</div>
-			<div class="item part" :class="{'current-ep': part.epid === currentPartId}" v-for="part in bangumiPartList" :title="part.title" @click="selectBangumiPart(part)"><span v-show="part.epid == currentPartId">● </span>{{ part.epid + 1 }}) {{ part.title }}</div>
+			<p class="list-title">{{ listTitle }}</p>
+			<div v-if="!items.length" class="empty-tip">当前视频没有分P或合集</div>
+			<div
+				class="item part"
+				:class="{'current-ep': item.key === currentKey}"
+				v-for="item in items"
+				:key="item.key"
+				:title="item.title"
+				@click="selectItem(item)"
+			>
+				<span v-show="item.key === currentKey">● </span>{{ item.index }}) {{ item.title }}
+			</div>
 		</div>
 	</div>
 
 	<script src="js/vue.min.js"></script>
 	<script>
-		const ipc = require('electron').ipcRenderer;
-		const remote = require('electron').remote;
+		'use strict';
+
+		const api = window.biliminiChild;
+
 		const v = new Vue({
 			el: '#wrapper',
 			data: {
-				partList: null,
-				bangumiPartList: null,
-				currentPartId: 0
+				kind: '',
+				listTitle: '视频分Part',
+				items: [],
+				currentKey: ''
 			},
 			methods: {
-				selectPart(index) {
-					this.currentPartId = index;
-					ipc.send('select-part', index + 1);
-				},
-				selectBangumiPart(part) {
-					this.currentPartId = part.epid;
-					ipc.send('select-bangumi-part', part);
+				selectItem(item) {
+					this.currentKey = item.key;
+					api.selectPartItem({
+						kind: this.kind,
+						key: item.key,
+						p: item.p,
+						bvid: item.bvid,
+						epId: item.epId,
+						title: item.title
+					});
 				},
 				closeWindow() {
-				  remote.getCurrentWindow().hide();
+					api.hideSelf();
 				}
 			}
 		});
 
-		// 更新分p列表
-		ipc.on('update-part', (ev, partList) => {
-			v.currentPartId = 0;
-			v.partList = partList;
-			v.bangumiPartList = null;
+		api.on('part:update', (payload) => {
+			if (!payload || !Array.isArray(payload.items)) {
+				v.kind = '';
+				v.listTitle = '视频分Part';
+				v.items = [];
+				v.currentKey = '';
+				return;
+			}
+			v.kind = payload.kind || 'parts';
+			v.listTitle = payload.title || '视频分Part';
+			v.items = payload.items;
+			v.currentKey = payload.currentKey || (payload.items[0] ? payload.items[0].key : '');
+			v.$nextTick(() => {
+				const cur = document.querySelector('.current-ep');
+				if (cur) cur.scrollIntoView({ block: 'center' });
+			});
 		});
-		// 番剧分p
-		ipc.on('update-bangumi-part', (ev, data) => {
-			v.currentPartId = data.currentPartId;
-			v.partList = null;
-			v.bangumiPartList = data.parts;
-		});
-		// 监听webview url改变
-		// https://github.com/chitosai/bilimini/issues/66
-		// 阿B现在支持自动跳转下一页了，这种情况下的跳转不会经过我们的代码触发_isLastNavigationSelectPart，
-		// 于是会被路由当作是打开了新视频而重新获取分p，currentPartId也因此被重置回0。我们一方面在路由那边加判断来防止重复获取同一个视频的分p，
-		// 另一方面每当webview加载了新的url时，就让路由把最新的url广播出来，然后这里我们监听这个事件并解析当前应该显示第几p
-		ipc.on('url-changed', (ev, url) => {
-			const m = /p\=(\d+)/.exec(url);
-			if (m) {
-				v.currentPartId = Number(m[1]) - 1;
-			} else {
-				v.currentPartId = 0;
+
+		api.on('part:url-changed', (url) => {
+			if (!url || !v.items.length) return;
+			if (v.kind === 'parts') {
+				const m = /[?&]p=(\d+)/i.exec(url);
+				v.currentKey = m ? m[1] : '1';
+			} else if (v.kind === 'season') {
+				const m = /\/video\/(BV[0-9A-Za-z]+|av\d+)/i.exec(url);
+				if (m) v.currentKey = m[1];
+			} else if (v.kind === 'bangumi') {
+				const m = /\/bangumi\/play\/ep(\d+)/i.exec(url);
+				if (m) v.currentKey = m[1];
 			}
 		});
 
-		window.onerror = function(err, f, line) {
-      var id = f.split('/');
-      utils.error(`${id[id.length-1]} : Line ${line}\n> ${err}`);
-    }
+		window.onerror = function (err, file, line) {
+			const name = String(file || '').split('/').pop();
+			api.error(`${name} : Line ${line}\n> ${err}`);
+		};
 	</script>
 </body>
 </html>

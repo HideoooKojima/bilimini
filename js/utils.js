@@ -1,135 +1,101 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { app } = require('electron');
 const Store = require('electron-store');
-const store = new Store();
-const fs = require('graceful-fs');
 
-// 设置，比永久储存库多一个默认值，诶嘿 (<ゝω·)☆
-var config = {
-    get(key) {
-        var val = store.get(key);
-        return val ? val : config[key];
-    },
-    set(key, value) {
-        if( typeof key == 'object' ) {
-            for( let k in key ) {
-                store.set(k, key[k]);
-                log.write({
-                    message: `更新用户设置：SET ${k} = ${JSON.stringify(key[k])}`
-                });
-            }
-        } else {
-            store.set(key, value);
-            log.write({
-                message: `更新用户设置：SET ${key} = ${JSON.stringify(value)}`
-            });
-        }
-    },
-    delete(key) {
-        store.delete(key);
-    },
-    windowSizeMini: [300, 187],
-    windowSizeFeed: [650, 760],
-    windowSizeDefault: [375, 500],
-    opacity: 1,
-    autoPause: false,
-    hideShortcut: process.platform == 'darwin' ? 'Alt + W' : 'Ctrl + E',
-    proxy: ''
+const DEFAULTS = {
+  windowSizeMini: [360, 225],
+  windowSizeFeed: [650, 760],
+  windowSizeDefault: [375, 560],
+  windowSizeLogin: [420, 560],
+  opacity: 1,
+  alwaysOnTop: true,
+  autoPause: false,
+  hideShortcut: process.platform === 'darwin' ? 'Alt+W' : 'Ctrl+E',
+  proxy: ''
+};
+
+const store = new Store({ defaults: DEFAULTS });
+
+function formatTimestamp(date) {
+  const pad = (n, len = 2) => String(n).padStart(len, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
 }
 
-// ajax
-var ajax = {
-    get: function(url, success, mode) {
-        var r = new XMLHttpRequest();
-        r.open("GET", url, true);
-        if( mode in userAgent ) {
-            r.setRequestHeader('userAgent', userAgent[mode]);
-        }
-        r.onreadystatechange = function () {
-            if (r.readyState != 4 || r.status != 200) return;
-            success(r.responseText);
-        };
-        r.send();
+function getLogFilePath() {
+  try {
+    return path.join(app.getPath('userData'), 'bilimini.log');
+  } catch (_) {
+    return path.join(__dirname, '..', 'bilimini.log');
+  }
+}
+
+function writeLog({ message, data, type, override }) {
+  try {
+    const logFile = getLogFilePath();
+    const now = formatTimestamp(new Date());
+    const indent = '\r\n' + ' '.repeat(26);
+    let body = String(message || '').replace(/\r?\n/g, indent);
+    if (data !== undefined && data !== null) {
+      try {
+        body += `${indent}${typeof data === 'string' ? data : JSON.stringify(data)}`;
+      } catch (_) {
+        body += `${indent}[Unserializable data]`;
+      }
     }
-}
+    const line = type
+      ? `* ${now} ${type} > ${body}\r\n`
+      : `${now} ${body}\r\n`;
 
-function getAppPath() {
-    const slash = require('path').sep;
-    var logFilePath = __dirname.split(slash);
-    logFilePath.length = logFilePath.lastIndexOf('bilimini') + 1;
-    logFilePath.push('');
-    return logFilePath.join(slash);
-}
-const appPath = getAppPath();
-
-function getVidWithP(url) {
-    const m  = /video\/(av\d+(?:\/?\?p=\d+)?)/.exec(url) ||
-             /video\/(BV\w+(?:\/?\?p=\d+)?)/.exec(url)
-    return m ? m[1] : null;
-}
-
-function getVid(url) {
-    const m = /video\/(av\d+)/.exec(url) || /video\/(BV\w+)/.exec(url);
-    return m ? m[1] : null;
-}
-
-function getFirstJsonFromString(text) {
-    const len = text.length;
-    for( let i = 0; i < len; i++ ) {
-        if( text[i] === '}' ) {
-            try {
-                const str = text.substr(0, i+1);
-                return JSON.parse(str);
-            } catch(e) {
-                // 
-            }
-        }
+    if (override) {
+      fs.writeFile(logFile, line, () => {});
+    } else {
+      fs.appendFile(logFile, line, () => {});
     }
-    return false;
+  } catch (_) {
+    // Ignore log I/O failures so app never crashes on logging
+  }
 }
 
-Date.prototype.format = function() {
-    return `${this.toLocaleDateString()} ${this.toTimeString().split(' ')[0]} ` + 
-            ('000' + this.getMilliseconds()).slice(-3);
-}
-var log = {
-    write(obj) {
-        var logFileName = appPath + 'bilimini.log',
-            now = new Date();
-            _msg = '',
-            LF = '\r\n' + ' '.repeat(23);
-        // 让每个换行前都空出33个字符的距离，这样能让message对齐
-        var message = obj.message.replace(/\n/g, LF);
-        if( obj.data ) {
-            message += `${LF} ${JSON.stringify(obj.data)}`;
-        }
-        if( obj.type ) {
-            _msg = `* ${now.format()} ${obj.type} > ${message}\r\n`;
-        } else {
-            _msg = `${now.format()} ${message}\r\n`;
-        }
-        if( obj.override ) {
-            fs.writeFile(logFileName, _msg);
-        } else {
-            fs.appendFile(logFileName, _msg);
-        }
+const config = {
+  defaults: DEFAULTS,
+  get(key) {
+    const val = store.get(key);
+    return val !== undefined ? val : DEFAULTS[key];
+  },
+  getAll() {
+    const result = {};
+    for (const key of Object.keys(DEFAULTS)) {
+      result[key] = config.get(key);
     }
-}
+    return result;
+  },
+  set(key, value) {
+    if (key && typeof key === 'object') {
+      for (const k of Object.keys(key)) {
+        store.set(k, key[k]);
+        writeLog({ message: `更新用户设置：SET ${k} = ${JSON.stringify(key[k])}` });
+      }
+    } else {
+      store.set(key, value);
+      writeLog({ message: `更新用户设置：SET ${key} = ${JSON.stringify(value)}` });
+    }
+  },
+  delete(key) {
+    store.delete(key);
+  }
+};
 
 module.exports = {
-    config,
-    ajax,
-    getVid,
-    getVidWithP,
-    getFirstJsonFromString,
-    log(message, data, override) {
-        log.write({
-            message,
-            data,
-            override
-        });
-    },
-    error(message, data, override) {
-        log.write({
-            message, data, override, type: 'ERROR'
-        });
-    }
-}
+  config,
+  getLogFilePath,
+  log(message, data, override) {
+    writeLog({ message, data, override });
+  },
+  error(message, data, override) {
+    writeLog({ message, data, override, type: 'ERROR' });
+  }
+};

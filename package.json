@@ -1,24 +1,60 @@
 {
   "name": "bilimini",
-  "version": "1.5.7",
+  "version": "2.0.0",
   "description": "Hide!bilibili",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "win64": "./node_modules/.bin/electron-builder --x64",
-    "win32": "./node_modules/.bin/electron-builder --ia32",
-    "mac": "./node_modules/.bin/electron-builder --mac",
-    "linux": "./node_modules/.bin/electron-builder --linux appimage"
+    "win64": "electron-builder --win nsis --x64",
+    "win64:portable": "electron-builder --win portable --x64",
+    "win64:all": "electron-builder --win nsis portable --x64",
+    "win32": "electron-builder --win nsis --ia32",
+    "mac": "electron-builder --mac",
+    "linux": "electron-builder --linux AppImage"
   },
-  "repository": "https://github.com/chitosai/bilimini",
+  "repository": "https://github.com/HideoooKojima/bilimini",
   "author": "TheC",
   "devDependencies": {
-    "electron": "^13.6.6",
-    "electron-builder": "^22.9.1"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
   },
   "build": {
+    "appId": "com.bilimini.app",
+    "productName": "bilimini",
+    "files": [
+      "**/*",
+      "!less/**",
+      "!log.js",
+      "!images/demo.gif",
+      "!.github/**"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-portable.${ext}"
+    },
     "mac": {
-      "category": "Network"
+      "category": "public.app-category.entertainment",
+      "icon": "build/icon.icns"
     },
     "linux": {
       "category": "Network",
@@ -27,7 +63,6 @@
   },
   "dependencies": {
     "electron-is-accelerator": "^0.1.2",
-    "electron-store": "^8.0.1",
-    "graceful-fs": "^4.2.6"
+    "electron-store": "^8.2.0"
   }
 }

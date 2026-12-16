@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="cn">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <title>Bilibili v.mini 设置中心</title>
@@ -10,23 +10,36 @@
     <span id="close" @click="closeWindow">x</span>
     <div id="config-list" class="list">
       <!-- 不透明度 -->
-      <p class="list-title">窗口不透明度</p>
-      <div class="item item-range"><input type="range" class="range" v-model="opacity" min="0.1" max="1" step="0.01"></div>
-      <!-- 按下老板键时是否暂停 -->
-      <p class="list-title">按下老板键时自动暂停</p>
-      <label class="item" :class="{active: autoPause}">
-          <input type="checkbox" class="checkbox" v-model="autoPause" /> <span style="vertical-align: middle;">自动暂停</span>
+      <p class="list-title">窗口不透明度（{{ Math.round(opacity * 100) }}%）</p>
+      <div class="item item-range">
+        <input type="range" class="range" v-model.number="opacity" min="0.1" max="1" step="0.01">
+      </div>
+
+      <!-- 窗口总在最前 -->
+      <p class="list-title">窗口置顶</p>
+      <label class="item" :class="{active: alwaysOnTop}">
+        <input type="checkbox" class="checkbox" v-model="alwaysOnTop" />
+        <span style="vertical-align: middle;">窗口总在最前</span>
       </label>
+
+      <!-- 按下老板键时是否暂停并静音 -->
+      <p class="list-title">老板键隐藏行为</p>
+      <label class="item" :class="{active: autoPause}">
+        <input type="checkbox" class="checkbox" v-model="autoPause" />
+        <span style="vertical-align: middle;">自动暂停并静音</span>
+      </label>
+
       <!-- 老板键 -->
       <p class="list-title">老板键</p>
-      <div class="item">
-        <input type="text" class="input" v-model="hideShortcut">
+      <div class="item item-row">
+        <input type="text" class="input" v-model="hideShortcut" @keyup.enter="saveHideShortcut">
         <span class="btn btn-submit" @click="saveHideShortcut">确定</span>
       </div>
+
       <!-- 代理 -->
-      <p class="list-title">代理设置</p>
-      <div class="item">
-        <input type="text" class="input" v-model="proxy" placeholder="scheme://host:port">
+      <p class="list-title">代理设置（留空恢复系统代理）</p>
+      <div class="item item-row">
+        <input type="text" class="input" v-model="proxy" placeholder="http://127.0.0.1:7890" @keyup.enter="saveProxy">
         <span class="btn btn-submit" @click="saveProxy">确定</span>
       </div>
     </div>
@@ -34,84 +47,90 @@
 
   <script src="js/vue.min.js"></script>
   <script>
-    const ipc = require('electron').ipcRenderer;
-    const remote = require('electron').remote;
-    const isAccelerator = require('electron-is-accelerator');
-    const utils = require('./js/utils.js');
-    const config = utils.config;
+    'use strict';
 
-    var lastOpacity = 1;
+    const api = window.biliminiChild;
+
+    function formatShortcutDisplay(s) {
+      return String(s || '').replace(/\s*\+\s*/g, ' + ');
+    }
+
+    function normalizeShortcut(raw) {
+      return String(raw || '')
+        .split('+')
+        .map((c) => {
+          const t = c.trim();
+          if (!t) return '';
+          return t.charAt(0).toUpperCase() + t.slice(1).toLowerCase();
+        })
+        .filter(Boolean)
+        .join('+');
+    }
 
     const v = new Vue({
       el: '#wrapper',
       data: {
+        ready: false,
         opacity: 1,
-        hideShortcut: '',
-        proxy: '',
+        alwaysOnTop: true,
         autoPause: false,
+        hideShortcut: '',
+        lastSavedShortcut: '',
+        proxy: ''
       },
       watch: {
         opacity(val) {
-          // 在不透明和透明间切换的瞬间，需要重新创建主窗口并切换模式
-          if( lastOpacity == 1 && val < 1 || lastOpacity < 1 && val == 1 ) {
-            ipc.send('recreate-main-window');
-          } else {
-            ipc.send('set-opacity');
-          }
-          lastOpacity = val;
-          config.set('opacity', val);
+          if (!this.ready) return;
+          api.setOpacity(Number(val));
+        },
+        alwaysOnTop(val) {
+          if (!this.ready) return;
+          api.setAlwaysOnTop(Boolean(val));
         },
         autoPause(val) {
-          config.set('autoPause', val);
+          if (!this.ready) return;
+          api.setAutoPause(Boolean(val));
         }
       },
       methods: {
         closeWindow() {
-          remote.getCurrentWindow().hide();
+          api.hideSelf();
         },
-        saveHideShortcut() {
-          var lastShortcut = config.get('hideShortcut'),
-              curShortcut = this.hideShortcut.split('+').map((c) => {
-                let _c = c.trim().toLowerCase().split('');
-                _c[0] = _c[0].toUpperCase();
-                return _c.join('');
-              }).join('+');
-          // 手动检查快捷键格式：
-          // 似乎随便瞎写一个字符串丢进globalShortcut.register会报错，而且这个错误还catch不到，必定会中断程序执行
-          // 所以只能在这里人工检查了
-          if( isAccelerator(curShortcut) ) {
-            this.hideShortcut = curShortcut.replace(/\+/g, ' + ');
-            config.set('hideShortcut', curShortcut);
-            ipc.send('update-hide-shortcut', lastShortcut);
+        async saveHideShortcut() {
+          const normalized = normalizeShortcut(this.hideShortcut);
+          const res = await api.setHideShortcut(normalized);
+          if (res && res.ok) {
+            this.lastSavedShortcut = res.shortcut;
+            this.hideShortcut = formatShortcutDisplay(res.shortcut);
           } else {
-            this.hideShortcut = lastShortcut.replace(/\+/g, ' + ');
-            utils.error(`快捷键被检测为不合法 ${curShortcut}`);
-            alert('你输入的快捷键不合法！\n合法的快捷键组合应当类似于「ctrl+shift+e」。\n合法的修饰键包括Ctrl、Alt、Shift、Cmd（仅Mac）、Option（仅Mac，等同于Alt）。')
+            this.hideShortcut = formatShortcutDisplay(this.lastSavedShortcut);
+            if (res && res.error === 'INVALID_ACCELERATOR') {
+              alert('你输入的快捷键不合法！\n合法组合如「Ctrl+Shift+E」。\n修饰键包括 Ctrl、Alt、Shift、Cmd（仅Mac）、Option（仅Mac）。');
+            }
           }
         },
-        saveProxy() {
-          config.set('proxy', this.proxy);
-          ipc.send('set-proxy');
+        async saveProxy() {
+          await api.setProxy(this.proxy);
         }
       },
-      mounted() {
-        this.opacity = lastOpacity = config.get('opacity');
-        this.hideShortcut = config.get('hideShortcut');
-        this.proxy = config.get('proxy');
-        this.autoPause = config.get('autoPause');
+      async mounted() {
+        const cfg = await api.getAllConfig();
+        this.opacity = Number(cfg.opacity);
+        this.alwaysOnTop = Boolean(cfg.alwaysOnTop);
+        this.autoPause = Boolean(cfg.autoPause);
+        this.lastSavedShortcut = cfg.hideShortcut;
+        this.hideShortcut = formatShortcutDisplay(cfg.hideShortcut);
+        this.proxy = cfg.proxy || '';
+        this.$nextTick(() => {
+          this.ready = true;
+        });
       }
     });
 
-    window.onerror = function(err, f, line) {
-      var id = f.split('/');
-      utils.error(`${id[id.length-1]} : Line ${line}\n> ${err}`);
-    }
-
-    if( !process.platform.indexOf('win') ) {
-      document.querySelectorAll('input[type=text]').forEach((input) => {
-        input.style.width = '70%';
-      });
-    }
+    window.onerror = function (err, file, line) {
+      const name = String(file || '').split('/').pop();
+      api.error(`${name} : Line ${line}\n> ${err}`);
+    };
   </script>
 </body>
 </html>

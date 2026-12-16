@@ -1,341 +1,658 @@
-const electron = require('electron');
-const app = electron.app;
-const ipc = electron.ipcMain;
-const dialog = electron.dialog;
-const globalShortcut = electron.globalShortcut;
-const Menu = electron.Menu;
-const utils = require('./js/utils.js');
+'use strict';
 
-// 禁用安全提示
-// https://www.electronjs.org/docs/tutorial/security
-// 目前electron会弹3个安全提示
-// 1、CSP要求禁用unsafe-eval，但这会造成Vue template无法运行时编译，这对我们影响很大，整个index大概都要重写，懒的搞
-// 2、enableBlinkFeature按照文档不传参默认是关闭的，但是不知道为什么我这里默认是开启的，我传false也关不掉，所以也不管了
-// 3、最后一个禁用remote模块，全部线程间传递都改用ipc，但是这同样涉及到非常多改动，懒得改
-// 反正我们的代码也都是本地的，我们完全不执行远程代码，应该不会有安全问题
-process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = true;
+const path = require('path');
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  dialog,
+  globalShortcut,
+  Menu,
+  screen,
+  session,
+  shell
+} = require('electron');
+const isAccelerator = require('electron-is-accelerator');
+const utils = require('./js/utils.js');
+const biliApi = require('./js/bili-api.js');
+const { isBilibiliHost, buildUserAgents } = require('./js/constants.js');
 
 const platform = process.platform.startsWith('win') ? 'win' : process.platform;
+const UA = buildUserAgents();
 
-// handle uncaught exception
+let mainWindow = null;
+let selectPartWindow = null;
+let configWindow = null;
+let cursorCheckTimer = null;
+let currentShortcut = '';
+let isQuitting = false;
+
+// Ensure single instance: re-launching while hidden restores main window
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      mainWindow.webContents.send('boss-key:show');
+    }
+  });
+}
+
 process.on('uncaughtException', (err) => {
   console.error('主线程意外报错', err);
-  utils.error(`主线程意外报错\n${err}`);
-  dialog.showErrorBox('肥肠抱歉', 
-    '好像似乎也许可能出现了意料之外的错误，我建议您现在关闭程序并到bilimini的根目录下找到一个名为bilimini.log的文件，并把这个文件通过电子邮件发送给我：i@thec.me。\n这份文件会帮助我了解您的程序在进行什么操作时出现了问题，因此它会包含您最近一次运行bilimini的浏览记录，如果您介意也可以选择不发送。_(:з」∠)_');
+  utils.error(`主线程意外报错\n${err && err.stack ? err.stack : err}`);
 });
 
-// Keep a global reference of the window object, if you don't, the window will
-// be closed automatically hen the JavaScript object is garbage collected.
-var mainWindow = null, mainWindowIsClosed = null;
-function openMainWindow() {
-  utils.log('主窗口：开始创建');
-  if( mainWindow ) {
-    utils.log('主窗口：检测到主窗口已存在，正在关闭她');
-    mainWindow.close();
-    utils.log('主窗口：原主窗口已关闭');
-  }
-  // 根据透明度设置决定是否要创建transparent窗口
-  // 不论在windows还是在mac下，正常窗口都会比transparent窗口多一个好看的阴影
-  // 所以我们不希望为了方便始终使用transparent
-  var opacity = utils.config.get('opacity'),
-      windowParams = {width: 375, height: 500, frame: false};
-  if( opacity < 1 ) {
-    windowParams.transparent = true;
-    windowParams.opacity = opacity;
-  }
-  // 新增两个参数，第一是electron 5.0的安全性要求 ↓
-  // https://www.electronjs.org/docs/tutorial/security#2-do-not-enable-nodejs-integration-for-remote-content
-  // 但是这个参数对架构改动实在太大了，根本不想改。而且bilimini限制了代码只访问b站域名的内容，大体上不会有太多安全问题，所以直接把这个安全要求忽略掉了
-  // 第二个参数是webview在5.0里默认被禁用了，又是个breaking change。。我人都傻了
-  windowParams.webPreferences = {
-    nodeIntegration: true,
-    webviewTag: true,
-    enableRemoteModule: true
-  }
-  mainWindow = new electron.BrowserWindow(windowParams);
-  mainWindow.loadURL('file://' + __dirname + '/index.html');
-  mainWindow.setAlwaysOnTop(true, 'torn-off-menu');
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-    utils.log('主窗口：已关闭');
-    // 主窗口关闭后如果3s都没有重新创建，就认为程序是被不正常退出了（例如windows下直接alt+f4），关闭整个程序
-    if( platform != 'darwin' ) {
-      mainWindowIsClosed = setTimeout(() => {
-        utils.log('主窗口：关闭超过 3s 未重新创建，程序自动退出');
-        app.quit();
-      }, 3000);
-    }
-  });
-  clearTimeout(mainWindowIsClosed);
-  utils.log('主窗口：已创建');
-  // mainWindow.webContents.openDevTools();
+process.on('unhandledRejection', (reason) => {
+  console.error('未处理的 Promise 拒绝', reason);
+  utils.error(`未处理的 Promise 拒绝\n${reason && reason.stack ? reason.stack : reason}`);
+});
+
+function clampOpacity(val) {
+  const num = Number(val);
+  if (Number.isNaN(num)) return 1;
+  return Math.min(1, Math.max(0.1, num));
 }
 
-function initMainWindow() {
-  ipc.on('recreate-main-window', openMainWindow);
-  ipc.on('close-main-window', () => {
-    if( platform == 'darwin' ) {
-      mainWindow.close();
-      selectPartWindow.hide();
-      configWindow.hide();
-    } else {
-      app.quit();
-    }
-  });
-  openMainWindow();
+function positionSelectPartWindow() {
+  if (!mainWindow || mainWindow.isDestroyed() || !selectPartWindow || selectPartWindow.isDestroyed()) {
+    return;
+  }
+  const [mx, my] = mainWindow.getPosition();
+  const [mw] = mainWindow.getSize();
+  const [sw] = selectPartWindow.getSize();
+  const display = screen.getDisplayMatching(mainWindow.getBounds());
+  const wa = display.workArea;
+
+  // Prefer right side of mainWindow; flip to left if overflowing right edge
+  let x = mx + mw + 10;
+  if (x + sw > wa.x + wa.width) {
+    x = Math.max(wa.x, mx - sw - 10);
+  }
+  const y = Math.min(Math.max(wa.y, my), wa.y + wa.height - selectPartWindow.getSize()[1]);
+  selectPartWindow.setPosition(Math.round(x), Math.round(y));
 }
 
-// 初始化选分p窗口
-var selectPartWindow = null;
-function initSelectPartWindow() {
-  utils.log('选p窗口：开始创建');
-  selectPartWindow = new electron.BrowserWindow({
-    width: 200, height: 300, frame: false, show: false,
-    webPreferences: {
-      nodeIntegration: true,
-      enableRemoteModule: true
-    }
-  });
-  selectPartWindow.loadURL('file://' + __dirname + '/selectP.html');
-  selectPartWindow.setAlwaysOnTop(true, 'modal-panel');
-  selectPartWindow.on('closed', () => {
-    selectPartWindow = null;
-    utils.log('选p窗口：已关闭');
-  });
-  utils.log('选p窗口：已创建');
-  // 切换、可开可关
-  ipc.on('toggle-select-part-window', () => {
-    if( selectPartWindow && selectPartWindow.isVisible() ) {
-      selectPartWindow.hide();
-    } else {
-      showSelectPartWindow();
-    }
-  });
-  // 仅开启
-  ipc.on('show-select-part-window', showSelectPartWindow);
-  // selectPartWindow.openDevTools();
+function positionConfigWindow() {
+  if (!mainWindow || mainWindow.isDestroyed() || !configWindow || configWindow.isDestroyed()) {
+    return;
+  }
+  const [mx, my] = mainWindow.getPosition();
+  const [mw] = mainWindow.getSize();
+  const [cw, ch] = configWindow.getSize();
+  const display = screen.getDisplayMatching(mainWindow.getBounds());
+  const wa = display.workArea;
+
+  // Prefer left side of mainWindow; flip to right if overflowing left edge
+  let x = mx - cw - 10;
+  if (x < wa.x) {
+    x = Math.min(wa.x + wa.width - cw, mx + mw + 10);
+  }
+  const y = Math.min(Math.max(wa.y, my), wa.y + wa.height - ch);
+  configWindow.setPosition(Math.round(x), Math.round(y));
 }
 
 function showSelectPartWindow() {
+  if (!mainWindow || !selectPartWindow) return;
   utils.log('选p窗口：打开');
-  if( !mainWindow || !selectPartWindow ) {
-    return;
-  }
-  var p = mainWindow.getPosition(), s = mainWindow.getSize(),
-      pos = [p[0] + s[0] + 10, p[1]];
-  selectPartWindow.setPosition(pos[0], pos[1]);
+  positionSelectPartWindow();
   selectPartWindow.show();
 }
 
-// 初始化设置窗口
-var configWindow = null;
-function initConfigWindow() {
-  utils.log('设置窗口：开始创建');
-  configWindow = new electron.BrowserWindow({
-    width: 200, height: 260, frame: false, show: false,
+function showConfigWindow() {
+  if (!mainWindow || !configWindow) return;
+  utils.log('设置窗口：打开');
+  positionConfigWindow();
+  configWindow.show();
+}
+
+function applyAlwaysOnTop(enabled) {
+  const flag = Boolean(enabled);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setAlwaysOnTop(flag, 'torn-off-menu');
+  }
+  if (selectPartWindow && !selectPartWindow.isDestroyed()) {
+    selectPartWindow.setAlwaysOnTop(flag, 'modal-panel');
+  }
+  if (configWindow && !configWindow.isDestroyed()) {
+    configWindow.setAlwaysOnTop(flag, 'modal-panel');
+  }
+}
+
+function openMainWindow() {
+  utils.log('主窗口：开始创建');
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.destroy();
+  }
+
+  const defaultSize = utils.config.get('windowSizeDefault');
+  const opacity = clampOpacity(utils.config.get('opacity'));
+  const alwaysOnTop = utils.config.get('alwaysOnTop');
+
+  mainWindow = new BrowserWindow({
+    width: defaultSize[0],
+    height: defaultSize[1],
+    minWidth: 260,
+    minHeight: 160,
+    frame: false,
+    resizable: true,
+    backgroundColor: '#ffffff',
+    icon: path.join(__dirname, 'build', platform === 'win' ? 'icon.ico' : 'icon256.png'),
     webPreferences: {
-      nodeIntegration: true,
-      enableRemoteModule: true,
+      preload: path.join(__dirname, 'preload', 'main-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true,
+      sandbox: false
     }
   });
-  configWindow.loadURL('file://' + __dirname + '/config.html');
-  configWindow.setAlwaysOnTop(true, 'modal-panel');
+
+  mainWindow.setOpacity(opacity);
+  mainWindow.setAlwaysOnTop(Boolean(alwaysOnTop), 'torn-off-menu');
+  mainWindow.loadFile(path.join(__dirname, 'index.html'));
+
+  mainWindow.on('move', () => {
+    if (selectPartWindow && !selectPartWindow.isDestroyed() && selectPartWindow.isVisible()) {
+      positionSelectPartWindow();
+    }
+    if (configWindow && !configWindow.isDestroyed() && configWindow.isVisible()) {
+      positionConfigWindow();
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    utils.log('主窗口：已关闭');
+    if (platform !== 'darwin' && !isQuitting) {
+      app.quit();
+    }
+  });
+
+  utils.log('主窗口：已创建');
+}
+
+function initSelectPartWindow() {
+  utils.log('选p窗口：开始创建');
+  selectPartWindow = new BrowserWindow({
+    width: 230,
+    height: 340,
+    frame: false,
+    show: false,
+    skipTaskbar: true,
+    resizable: true,
+    backgroundColor: '#f25d8e',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload', 'child-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  selectPartWindow.loadFile(path.join(__dirname, 'selectP.html'));
+  selectPartWindow.setAlwaysOnTop(Boolean(utils.config.get('alwaysOnTop')), 'modal-panel');
+  selectPartWindow.on('closed', () => {
+    selectPartWindow = null;
+  });
+}
+
+function initConfigWindow() {
+  utils.log('设置窗口：开始创建');
+  configWindow = new BrowserWindow({
+    width: 230,
+    height: 330,
+    frame: false,
+    show: false,
+    skipTaskbar: true,
+    resizable: false,
+    backgroundColor: '#f25d8e',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload', 'child-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  configWindow.loadFile(path.join(__dirname, 'config.html'));
+  configWindow.setAlwaysOnTop(Boolean(utils.config.get('alwaysOnTop')), 'modal-panel');
   configWindow.on('closed', () => {
     configWindow = null;
-    utils.log('设置窗口：已关闭');
   });
-  utils.log('设置窗口：已创建');
-  // 切换、可开可关
-  ipc.on('toggle-config-window', () => {
-    if( configWindow && configWindow.isVisible() ) {
+}
+
+function startTopbarCursorMonitor() {
+  if (cursorCheckTimer) clearInterval(cursorCheckTimer);
+  let lastStatus = 'OUT';
+
+  cursorCheckTimer = setInterval(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+      if (lastStatus === 'IN') {
+        lastStatus = 'OUT';
+      }
+      return;
+    }
+
+    const mouse = screen.getCursorScreenPoint();
+    const bounds = mainWindow.getBounds();
+    const triggerRightMargin = lastStatus === 'IN' ? 0 : 16;
+    const minHeight = lastStatus === 'IN' ? 110 : 36;
+    const triggerHeight = Math.max(minHeight, Math.round(bounds.height * 0.1));
+
+    const inside =
+      mouse.x >= bounds.x &&
+      mouse.x <= bounds.x + bounds.width - triggerRightMargin &&
+      mouse.y >= bounds.y &&
+      mouse.y <= bounds.y + triggerHeight;
+
+    if (inside && lastStatus === 'OUT') {
+      lastStatus = 'IN';
+      mainWindow.webContents.send('topbar:visibility', true);
+    } else if (!inside && lastStatus === 'IN') {
+      lastStatus = 'OUT';
+      mainWindow.webContents.send('topbar:visibility', false);
+    }
+  }, 150);
+}
+
+function setupWebviewGuards() {
+  // Strip Electron/bilimini tokens from default session UA globally
+  session.defaultSession.setUserAgent(UA.desktop);
+
+  app.on('web-contents-created', (_event, contents) => {
+    if (contents.getType() !== 'webview') return;
+
+    // Replace deprecated 'new-window' event with setWindowOpenHandler
+    contents.setWindowOpenHandler(({ url }) => {
+      utils.log(`Webview 新窗口拦截：${url}`);
+      if (!url || !/^https?:\/\//i.test(url)) {
+        return { action: 'deny' };
+      }
+      if (isBilibiliHost(url)) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('webview:navigate', url);
+        }
+      } else {
+        shell.openExternal(url);
+      }
+      return { action: 'deny' };
+    });
+
+    // Block bilibili:// or other external app launch schemes
+    contents.on('will-navigate', (e, url) => {
+      if (!/^https?:\/\//i.test(url)) {
+        utils.log(`阻止非 HTTP(S) 协议跳转：${url}`);
+        e.preventDefault();
+      }
+    });
+
+    // Forward Esc / ArrowUp / ArrowDown shortcuts cleanly to host
+    contents.on('before-input-event', (_e, input) => {
+      if (input.type !== 'keyDown' || input.isAutoRepeat) return;
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (input.key === 'Escape') {
+        mainWindow.webContents.send('shortcut:esc');
+      } else if ((input.key === 'ArrowUp' || input.key === 'ArrowDown') && !input.control && !input.alt && !input.meta) {
+        mainWindow.webContents.send('shortcut:volume', input.key === 'ArrowUp' ? 'up' : 'down');
+      }
+    });
+  });
+}
+
+async function applyProxy(isUpdate) {
+  const proxy = String(utils.config.get('proxy') || '').trim();
+  if (!proxy && !isUpdate) {
+    return { ok: true };
+  }
+  utils.log(`代理：设置代理 "${proxy}", isUpdate: ${Boolean(isUpdate)}`);
+  try {
+    if (!proxy) {
+      await session.defaultSession.setProxy({ mode: 'system' });
+    } else {
+      await session.defaultSession.setProxy({ proxyRules: proxy });
+    }
+    utils.log('代理：设置成功');
+    if (isUpdate) {
+      dialog.showMessageBox(configWindow || mainWindow, {
+        type: 'info',
+        message: proxy ? `代理设置成功：${proxy}` : '已清除自定义代理，恢复系统代理'
+      });
+    }
+    return { ok: true };
+  } catch (err) {
+    utils.error(`代理设置失败：${err.message}`);
+    if (isUpdate) {
+      dialog.showErrorBox('代理设置失败', err.message);
+    }
+    return { ok: false, error: err.message };
+  }
+}
+
+function handleBossKey() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    openMainWindow();
+    return;
+  }
+  if (mainWindow.isVisible()) {
+    mainWindow.hide();
+    mainWindow.webContents.send('boss-key:hide');
+    if (selectPartWindow && !selectPartWindow.isDestroyed() && selectPartWindow.isVisible()) {
+      selectPartWindow.hide();
+    }
+    if (configWindow && !configWindow.isDestroyed() && configWindow.isVisible()) {
+      configWindow.hide();
+    }
+  } else {
+    mainWindow.showInactive();
+    mainWindow.webContents.send('boss-key:show');
+  }
+}
+
+function registerBossShortcut(shortcut, isUpdate) {
+  const normalized = String(shortcut || '').replace(/\s+/g, '');
+  if (!normalized || !isAccelerator(normalized)) {
+    return { ok: false, error: 'INVALID_ACCELERATOR' };
+  }
+
+  const prev = currentShortcut;
+  if (prev) {
+    globalShortcut.unregister(prev);
+  }
+
+  let ok = false;
+  try {
+    ok = globalShortcut.register(normalized, handleBossKey);
+  } catch (_) {
+    ok = false;
+  }
+
+  if (!ok) {
+    // Roll back to previous working shortcut
+    if (prev) {
+      try {
+        globalShortcut.register(prev, handleBossKey);
+      } catch (_) {}
+    }
+    utils.log(`老板键注册失败：${normalized}`);
+    if (isUpdate) {
+      dialog.showErrorBox('修改老板键失败', `「${normalized}」不能用作全局快捷键或已被其他程序占用`);
+    }
+    return { ok: false, error: 'REGISTER_FAILED' };
+  }
+
+  currentShortcut = normalized;
+  utils.config.set('hideShortcut', normalized);
+  utils.log(`老板键注册成功：${normalized}`);
+
+  if (isUpdate) {
+    dialog.showMessageBox(configWindow || mainWindow, {
+      type: 'info',
+      message: `修改成功，老板键已替换为「${normalized}」`
+    });
+  }
+  return { ok: true, shortcut: normalized };
+}
+
+function initIpc() {
+  // App & Config
+  ipcMain.handle('app:get-version', () => app.getVersion());
+  ipcMain.handle('config:get', (_ev, key) => utils.config.get(key));
+  ipcMain.handle('config:get-all', () => utils.config.getAll());
+  ipcMain.handle('config:set', (_ev, key, value) => {
+    utils.config.set(key, value);
+    return true;
+  });
+
+  ipcMain.handle('config:set-opacity', (_ev, val) => {
+    const opacity = clampOpacity(val);
+    utils.config.set('opacity', opacity);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setOpacity(opacity);
+    }
+    return opacity;
+  });
+
+  ipcMain.handle('config:set-always-on-top', (_ev, val) => {
+    const flag = Boolean(val);
+    utils.config.set('alwaysOnTop', flag);
+    applyAlwaysOnTop(flag);
+    return flag;
+  });
+
+  ipcMain.handle('config:set-auto-pause', (_ev, val) => {
+    const flag = Boolean(val);
+    utils.config.set('autoPause', flag);
+    return flag;
+  });
+
+  ipcMain.handle('config:set-hide-shortcut', (_ev, shortcut) => {
+    return registerBossShortcut(shortcut, true);
+  });
+
+  ipcMain.handle('config:set-proxy', async (_ev, proxy) => {
+    utils.config.set('proxy', String(proxy || '').trim());
+    return applyProxy(true);
+  });
+
+  // Window management
+  ipcMain.on('window:close-main', () => {
+    if (platform === 'darwin') {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+      if (selectPartWindow && !selectPartWindow.isDestroyed()) selectPartWindow.hide();
+      if (configWindow && !configWindow.isDestroyed()) configWindow.hide();
+    } else {
+      isQuitting = true;
+      app.quit();
+    }
+  });
+
+  ipcMain.on('window:hide-self', (ev) => {
+    const win = BrowserWindow.fromWebContents(ev.sender);
+    if (win && !win.isDestroyed()) {
+      win.hide();
+    }
+  });
+
+  ipcMain.on('window:toggle-select-part', () => {
+    if (!selectPartWindow || selectPartWindow.isDestroyed()) return;
+    if (selectPartWindow.isVisible()) {
+      selectPartWindow.hide();
+    } else {
+      showSelectPartWindow();
+    }
+  });
+
+  ipcMain.on('window:toggle-config', () => {
+    if (!configWindow || configWindow.isDestroyed()) return;
+    if (configWindow.isVisible()) {
       configWindow.hide();
     } else {
       showConfigWindow();
     }
   });
-  // 仅开启
-  ipc.on('show-config-window', showConfigWindow);
-  // configWindow.openDevTools();
-}
 
-function showConfigWindow() {
-  utils.log('设置窗口：打开');
-  if( !mainWindow || !configWindow ) {
-    return;
-  }
-  var p = mainWindow.getPosition(), s = configWindow.getSize(),
-      pos = [p[0] - s[0] - 10, p[1]];
-  configWindow.setPosition(pos[0], pos[1]);
-  configWindow.show();
-}
+  ipcMain.handle('window:resize-for-type', (_ev, windowType) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    const targetSize = utils.config.get(windowType);
+    if (!Array.isArray(targetSize) || targetSize.length !== 2) return false;
 
-function initExchangeMessageForRenderers() {
-  // 转发分p数据，真的只能用这么蠢的方法实现么。。。
-  ipc.on('update-part', (ev, args) => {
-    if( !args && selectPartWindow && selectPartWindow.isVisible() ) {
-      selectPartWindow.hide();
-    } else {
-      selectPartWindow && selectPartWindow.webContents.send('update-part', args);
+    const currentBounds = mainWindow.getBounds();
+    const display = screen.getDisplayMatching(currentBounds);
+    const wa = display.workArea;
+
+    // Anchor to bottom-right corner like original bilimini
+    const rightBottomX = currentBounds.x + currentBounds.width;
+    const rightBottomY = currentBounds.y + currentBounds.height;
+
+    let targetX = rightBottomX - targetSize[0];
+    let targetY = rightBottomY - targetSize[1];
+
+    // Clamp cleanly inside current display workArea
+    targetX = Math.max(wa.x + 10, Math.min(targetX, wa.x + wa.width - targetSize[0] - 10));
+    targetY = Math.max(wa.y + 10, Math.min(targetY, wa.y + wa.height - targetSize[1] - 10));
+
+    mainWindow.setBounds({
+      x: Math.round(targetX),
+      y: Math.round(targetY),
+      width: Math.round(targetSize[0]),
+      height: Math.round(targetSize[1])
+    }, true);
+
+    if (selectPartWindow && !selectPartWindow.isDestroyed() && selectPartWindow.isVisible()) {
+      positionSelectPartWindow();
+    }
+    if (configWindow && !configWindow.isDestroyed() && configWindow.isVisible()) {
+      positionConfigWindow();
+    }
+    return true;
+  });
+
+  ipcMain.on('window:save-size', (_ev, windowType) => {
+    if (!mainWindow || mainWindow.isDestroyed() || !windowType) return;
+    const [w, h] = mainWindow.getSize();
+    const prev = utils.config.get(windowType);
+    if (!Array.isArray(prev) || prev[0] !== w || prev[1] !== h) {
+      utils.config.set(windowType, [w, h]);
     }
   });
-  // 转发番剧分p消息，这俩的格式是不一样的，番剧的分p里带了playurl
-  ipc.on('update-bangumi-part', (ev, args) => {
-    selectPartWindow && selectPartWindow.webContents.send('update-bangumi-part', args);
-  });
-  // 转发当前webview的url地址给分p页面，方便分p页面判断当前位置
-  ipc.on('url-changed', (ev, args) => {
-    selectPartWindow && selectPartWindow.send('url-changed', args);
-  });
-  // 转发选p消息
-  ipc.on('select-part', (ev, args) => {
-    mainWindow && mainWindow.webContents.send('select-part', args);
-  });
-  // 番剧选P
-  ipc.on('select-bangumi-part', (ev, args) => {
-    mainWindow && mainWindow.webContents.send('select-bangumi-part', args);
-  });
-  // 设置主窗口透明度
-  ipc.on('set-opacity', () => {
-    const opacity = utils.config.get('opacity');
-    mainWindow && mainWindow.setOpacity(Number(opacity));
-  });
-}
 
-// 当主窗口收到各种消息时的反应
-function initActionOnMessage() {
-  // mainWindow在default/mini尺寸间切换时同时移动selectPartWindow
-  ipc.on('main-window-resized', (ev, pos, size) => {
-    if( selectPartWindow.isVisible() ) {
-      showSelectPartWindow();
-    }
-    if( configWindow.isVisible() ) {
-      showConfigWindow();
+  ipcMain.on('shell:open-external', (_ev, url) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+      shell.openExternal(url);
     }
   });
-  // 用户设置proxy时更新session代理
-  ipc.on('set-proxy', () => {
-    setProxy(true);
-  });
-}
 
-// 更新webview代理设置
-function setProxy(isUpdate) {
-  var proxy = utils.config.get('proxy');
-  // 如果是用户手动设置代理，那么要允许用户通过设置空白代理来删除代理，反之当初始化时忽略空白代理
-  if( proxy == '' && !isUpdate ) {
-    return false;
-  }
-  utils.log(`代理：设置代理 ${proxy}, isUpdate：${!!isUpdate}`);
-  if( mainWindow ) {
-    mainWindow.webContents.session.setProxy({
-      proxyRules: proxy
-    }, () => {
-      if( isUpdate ) {
-        dialog.showMessageBox({
-          message: '设置代理成功'
-        });
+  // Bilibili API helpers
+  ipcMain.handle('bili:fetch-video-parts', async (_ev, urlOrId) => {
+    try {
+      return await biliApi.fetchVideoParts(urlOrId);
+    } catch (err) {
+      utils.error(`获取视频分P/合集失败：${err.message}`);
+      return null;
+    }
+  });
+
+  ipcMain.handle('bili:fetch-bangumi-parts', async (_ev, url) => {
+    try {
+      return await biliApi.fetchBangumiParts(url);
+    } catch (err) {
+      utils.error(`获取番剧选集失败：${err.message}`);
+      return null;
+    }
+  });
+
+  ipcMain.handle('bili:resolve-short-url', async (_ev, url) => {
+    try {
+      return await biliApi.resolveShortUrl(url);
+    } catch (err) {
+      utils.error(`解析短链失败：${err.message}`);
+      return url;
+    }
+  });
+
+  // Part window message forwarding
+  ipcMain.on('part:update', (_ev, payload) => {
+    if (!payload) {
+      if (selectPartWindow && !selectPartWindow.isDestroyed()) {
+        selectPartWindow.webContents.send('part:update', null);
+        if (selectPartWindow.isVisible()) {
+          selectPartWindow.hide();
+        }
       }
-      utils.log('代理：设置成功');
-    });
-  }
+      return;
+    }
+    if (selectPartWindow && !selectPartWindow.isDestroyed()) {
+      selectPartWindow.webContents.send('part:update', payload);
+    }
+  });
+
+  ipcMain.on('part:url-changed', (_ev, url) => {
+    if (selectPartWindow && !selectPartWindow.isDestroyed()) {
+      selectPartWindow.webContents.send('part:url-changed', url);
+    }
+  });
+
+  ipcMain.on('part:select', (_ev, item) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('part:select', item);
+    }
+  });
+
+  // Logging from renderers
+  ipcMain.on('log:info', (_ev, msg, data) => utils.log(msg, data));
+  ipcMain.on('log:error', (_ev, msg, data) => utils.error(msg, data));
 }
 
-function init() {
-  utils.log(`主线程：初始化；Platform：${process.platform}`, null, true);
-  initGlobalShortcut();
-  initMenu();
-  initMainWindow();
-  initSelectPartWindow();
-  initConfigWindow();
-  initActionOnMessage();
-  setProxy();
-  initExchangeMessageForRenderers();
-  utils.log('主线程：初始化流程结束');
-}
-
-// This method will be called when Electron has finished
-// initialization and is ready to create browser windows.
-// Some APIs can only be used after this event occurs.
-app.on('ready', init);
-
-app.on('activate', () => {
-  // On OS X it's common to re-create a window in the app when the
-  // dock icon is clicked and there are no other windows open.
-  if( mainWindow === null ) {
-    openMainWindow();
-  } else {
-    mainWindow.show();
-  }
-});
-
-app.on('window-all-closed', () => {
-  utils.log('主线程：所有窗口关闭');
-  if( platform != 'darwin' ) {
-    utils.log('主线程：非OSX平台，程序即将退出');
-    app.quit();
-  }
-});
-
-// 菜单
 function initMenu() {
-  utils.log('菜单：初始化');
-  // 本来我们是不需要菜单的，但是因为mac上app必须有菜单，所以只在mac上做一下
-  var template = [{
-      label: app.name,
+  const template = [
+    ...(platform === 'darwin'
+      ? [{
+          label: app.name,
+          submenu: [
+            { role: 'hide' },
+            { role: 'hideOthers' },
+            { role: 'unhide' },
+            { type: 'separator' },
+            { role: 'quit' }
+          ]
+        }]
+      : []),
+    {
+      label: 'Edit',
       submenu: [
-        { role: 'hide' },
-        { role: 'hideothers' },
-        { role: 'unhide' },
+        { role: 'undo' },
+        { role: 'redo' },
         { type: 'separator' },
-        { role: 'quit' }
-      ]
-    }, {
-      label: 'Shortcuts',
-      submenu: [
+        { role: 'cut' },
         { role: 'copy' },
         { role: 'paste' },
-        { role: 'delete' },
-        { role: 'selectall' },
-        {
-          label: 'Backward',
-          accelerator: 'Esc',
-          click() { mainWindow.webContents.send('press-esc'); }
-        }, { 
-          label: 'Volume+',
-          accelerator: 'Up',
-          click() { mainWindow.webContents.send('change-volume', 'up'); }
-        }, {
-          label: 'Volume-',
-          accelerator: 'Down',
-          click() { mainWindow.webContents.send('change-volume', 'down'); }
-        }
+        { role: 'selectAll' }
       ]
-    }, {
+    },
+    {
       label: 'Debug',
       submenu: [
         {
           label: 'Inspect Main Window',
           accelerator: 'CmdOrCtrl+1',
-          click() { mainWindow.webContents.openDevTools(); }
+          click() {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.openDevTools({ mode: 'detach' });
+            }
+          }
         },
         {
           label: 'Inspect Select Part Window',
           accelerator: 'CmdOrCtrl+2',
-          click() { selectPartWindow.webContents.openDevTools(); }
+          click() {
+            if (selectPartWindow && !selectPartWindow.isDestroyed()) {
+              selectPartWindow.webContents.openDevTools({ mode: 'detach' });
+            }
+          }
         },
         {
           label: 'Inspect Config Window',
           accelerator: 'CmdOrCtrl+3',
-          click() { configWindow.webContents.openDevTools(); }
+          click() {
+            if (configWindow && !configWindow.isDestroyed()) {
+              configWindow.webContents.openDevTools({ mode: 'detach' });
+            }
+          }
         },
         {
           label: 'Inspect Webview',
           accelerator: 'CmdOrCtrl+4',
-          click() { mainWindow.webContents.send('openWebviewDevTools'); }
+          click() {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('webview:open-devtools');
+            }
+          }
         }
       ]
-    }, {
+    },
+    {
       role: 'window',
       submenu: [
         { role: 'minimize' },
@@ -343,47 +660,46 @@ function initMenu() {
       ]
     }
   ];
-  var menu = Menu.buildFromTemplate(template);
-  Menu.setApplicationMenu(menu);
-  utils.log('菜单：初始化结束');
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-// 老板键
-function bindGlobalShortcut(isUpdate) {
-  utils.log(`老板键：开始注册，isUpdate: ${!!isUpdate}`);
-  var shortcut = utils.config.get('hideShortcut');
-  let bindRes = globalShortcut.register(shortcut, () => {
-    if( mainWindow ) {
-      if( mainWindow.isVisible() ) {
-        mainWindow.hide();
-        mainWindow.webContents.send('hide-hide-hide');
-        selectPartWindow && selectPartWindow.isVisible() && selectPartWindow.hide();
-        configWindow && configWindow.isVisible() && configWindow.hide();
-      } else {
-        mainWindow.showInactive();
-      }
-    } else {
-      openMainWindow();
-    }
-  });
-  if( !bindRes ) {
-    utils.log('老板键：注册失败');
-    dialog.showErrorBox(`修改老板键失败，「${shortcut}」可能不能用作全局快捷键或已被其他程序占用`, '');
-    return false;
-  } else if( isUpdate ) {
-    // 通过设置页面修改快捷键成功时弹个窗提示修改成功
-    dialog.showMessageBox({
-      type: 'info',
-      message: `修改成功，老板键已替换为「${shortcut}」`
-    });
+app.whenReady().then(async () => {
+  utils.log(`主线程：初始化；Platform: ${process.platform}; Electron: ${process.versions.electron}`, null, true);
+  setupWebviewGuards();
+  initIpc();
+  initMenu();
+  await applyProxy(false);
+  openMainWindow();
+  initSelectPartWindow();
+  initConfigWindow();
+  startTopbarCursorMonitor();
+
+  const savedShortcut = utils.config.get('hideShortcut');
+  registerBossShortcut(savedShortcut, false);
+  utils.log('主线程：初始化流程结束');
+});
+
+app.on('activate', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    openMainWindow();
+  } else {
+    mainWindow.show();
+    mainWindow.webContents.send('boss-key:show');
   }
-  utils.log('老板键：注册成功');
-}
+});
 
-function initGlobalShortcut() {
-  ipc.on('update-hide-shortcut', (ev, args) => {
-    globalShortcut.unregister(args);
-    bindGlobalShortcut(true);
-  });
-  bindGlobalShortcut();
-}
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (cursorCheckTimer) {
+    clearInterval(cursorCheckTimer);
+    cursorCheckTimer = null;
+  }
+  globalShortcut.unregisterAll();
+});
+
+app.on('window-all-closed', () => {
+  utils.log('主线程：所有窗口关闭');
+  if (platform !== 'darwin') {
+    app.quit();
+  }
+});
