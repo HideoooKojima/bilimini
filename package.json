@@ -23,10 +23,7 @@
     "productName": "bilimini",
     "files": [
       "**/*",
-      "!less/**",
-      "!log.js",
-      "!images/demo.gif",
-      "!.github/**"
+      "!images/demo.gif"
     ],
     "win": {
       "icon": "build/icon.ico",
